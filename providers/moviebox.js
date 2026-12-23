@@ -1,4 +1,25 @@
 const matchGuard = require('../matching');
+// Preserve full-list guard decisions. Its duplicate-variant rejections can hide
+// search entries whose actual links or unknown metadata have not been checked.
+function guardWithExactRetries(req,rows){
+  const result=matchGuard.pickWithReasons(req,rows),picked=[],used=new Set();
+  const duplicateCounts=new Map();
+  for(const x of result.rejected||[])if(x.reason==='duplicate variant')duplicateCounts.set(x.title,(duplicateCounts.get(x.title)||0)+1);
+  for(const selected of result.picked){
+    picked.push(selected);used.add(selected);
+    for(const row of rows){
+      if(used.has(row)||result.picked.includes(row))continue;
+      const title=row.title||row.name||'', count=duplicateCounts.get(title)||0;
+      if(!count)continue;
+      const pair=matchGuard.pickWithReasons(req,[selected,row]);
+      if(pair.picked.includes(selected)&&!pair.picked.includes(row)&&pair.rejected.some(x=>x.title===title&&x.reason==='duplicate variant')){
+        used.add(row);picked.push(row);duplicateCounts.set(title,count-1);
+      }
+    }
+  }
+  return {...result,picked};
+}
+
 'use strict';
 // providers/moviebox.js - MovieBox provider for the stream hub.
 // Site + title matching + series seasons + every audio dub (language) + subtitles.
@@ -156,7 +177,7 @@ function dedupeStreams(list) {
     const seen = new Set(), out = [];
     for (const s of list || []) {
         if (!s || !s.url) continue;
-        const key = String(s.language || '').trim().toLowerCase() + '|' + (s.height || 0) + '|' + s.url;
+        const key = JSON.stringify([s.language,s.height,s.url,s.signName,s.signValue,s.subtitles]);
         if (seen.has(key)) continue;
         seen.add(key);
         out.push(s);
@@ -247,7 +268,7 @@ async function fetchPlay(subjectId, slug, type, season, episode) {
         const height = parseStreamHeight(item);
         // Per-variant dedupe: height + URL (language is this variant's).
         // URL alone collapsed same-master-URL resolutions into one entry.
-        const seenKey = height + '|' + u.origin + u.pathname;
+        const seenKey = JSON.stringify([height,item.url,item.id,item.videoId,item.language,item.subtitles,item.signCookie]);
         if (seen.has(seenKey)) continue;
         seen.add(seenKey);
         // Signed cookie: the old working version sent this with each stream.
@@ -348,48 +369,31 @@ async function getStreams(ctx) {
     const titles = [...new Set([...primary, ...aliases])];
     if (!primary.length) return [];
     const year = Number(String(details.release_date || details.first_air_date || '').slice(0, 4));
-    const keywords = [];
-    const addKeyword = (k) => { const v = String(k || '').trim(); if (v && !keywords.includes(v)) keywords.push(v); };
-    for (const t of titles.slice(0, 3)) addKeyword(t);
-    if (year) for (const t of titles.slice(0, 2)) addKeyword(t + ' ' + year);
-    for (const t of titles.slice(0, 2)) { const s = t.replace(/^(?:the)\s+/i, '').trim(); if (s && s !== t) addKeyword(s); }
-    // Collect raw results from every configured query before asking the guard.
-    const searches = await Promise.all(keywords.slice(0, 8).map(async keyword => {
-        try { return await search(keyword); }
-        catch (e) { console.error('[MovieBox] search failed: ' + e.message); return []; }
-    }));
-    const seen = new Set();
-    const rows = searches.flat().filter(row => {
-        if (!row) return false;
-        const key = JSON.stringify([row.id, row.title, row.year, row.type]);
-        return !seen.has(key) && seen.add(key);
-    });
-    const selected = rankMatches(rows, titles, year, type, season, episode);
-    const selectedIds = new Set();
-    const candidates = selected.filter(row => !selectedIds.has(row.id) && selectedIds.add(row.id));
-    if (!candidates.length) return [];
-    const wantedSeason = type === 'series' ? Number(season) : 0;
-    const wantedEpisode = type === 'series' ? Number(episode) : 0;
-    const batches = await Promise.all(candidates.map(async candidate => {
-        try { return await fetchStreams(candidate.id, type, wantedSeason, wantedEpisode); }
-        catch (e) { console.error('[MovieBox] subject ' + candidate.id + ': ' + e.message); return []; }
-    }));
-    const found = batches.flat();
-    if (!found.length) return [];
+    // Query the main title and year first; aliases are only tried after a miss.
+    const keywords = [...new Set([year ? primary[0] + ' ' + year : primary[0], primary[0], ...primary.slice(1), ...aliases].map(x => String(x || '').trim()).filter(Boolean))];
+    const req = {title:titles[0], aliases:titles.slice(1), year, type, season, episode};
+    const collected=[],successfulRows=new Set();
     const titleLine = type === 'series'
         ? titles[0] + ' S' + String(season).padStart(2, '0') + 'E' + String(episode).padStart(2, '0') + ' (' + (year || '?') + ')'
         : titles[0] + ' (' + (year || '?') + ')';
-    return dedupeStreams(found).map((f) => {
-        const quality = qualityLabel(f.height);
-        const language = f.language || 'Original';
-        return {
-            name: 'MovieBox [' + language + '] | ' + quality,
-            title: titleLine + '\n' + language + ' | ' + quality + ' | MovieBox',
-            url: f.url, quality, height: f.height || 0, provider: 'MovieBox',
-            headers: { 'User-Agent': UA, Referer: SITE + '/', ...(f.signName ? { [f.signName]: f.signValue } : {}) },
-            subtitles: f.subtitles ?? []
-        };
+    const convert=(found)=>dedupeStreams(found).map(f=>{
+        const quality=qualityLabel(f.height),language=f.language||'Unknown audio';
+        return {name:'MovieBox ['+language+'] | '+quality,title:titleLine+'\n'+language+' | '+quality+' | MovieBox',url:f.url,quality,height:f.height||0,provider:'MovieBox',language,headers:{'User-Agent':UA,Referer:SITE+'/',...(f.signName?{[f.signName]:f.signValue}:{})},subtitles:f.subtitles??[]};
     });
+    for(const keyword of keywords){
+      let rows=[];try{rows=await(ctx.withSearch?ctx.withSearch(()=>search(keyword)):search(keyword));}catch(e){console.error('[MovieBox] search failed: '+e.message);continue;}
+      const picked=guardWithExactRetries(req,rows.map(x=>({...x,type:x.type==='any'?null:x.type})));
+      console.log('[MovieBox] query='+JSON.stringify(keyword)+' accepted='+picked.picked.length+' rejected='+JSON.stringify(picked.rejected));
+      for(const candidate of picked.picked){
+        const rowKey=JSON.stringify(candidate);if(successfulRows.has(rowKey))continue;
+        let found=[];try{found=await fetchStreams(candidate.id,type,type==='series'?Number(season):0,type==='series'?Number(episode):0);}catch(e){console.error('[MovieBox] extraction failed: '+e.message);}
+        let result=convert(found);if(ctx.decorateVariants)result=ctx.decorateVariants(result,candidate);
+        if(result.length){successfulRows.add(rowKey);collected.push(...result);ctx.emitStreams?.(result);}
+      }
+      if(picked.picked.length)break;
+    }
+    return collected;
+
   } catch (e) {
     // Never throw out of getStreams: return [] so the hub stays up.
     console.error('[MovieBox] getStreams failed: ' + e.message);
