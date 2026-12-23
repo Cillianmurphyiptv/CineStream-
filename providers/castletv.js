@@ -1,4 +1,25 @@
 const matchGuard = require('../matching');
+// Preserve full-list guard decisions. Its duplicate-variant rejections can hide
+// search entries whose actual links or unknown metadata have not been checked.
+function guardWithExactRetries(req,rows){
+  const result=matchGuard.pickWithReasons(req,rows),picked=[],used=new Set();
+  const duplicateCounts=new Map();
+  for(const x of result.rejected||[])if(x.reason==='duplicate variant')duplicateCounts.set(x.title,(duplicateCounts.get(x.title)||0)+1);
+  for(const selected of result.picked){
+    picked.push(selected);used.add(selected);
+    for(const row of rows){
+      if(used.has(row)||result.picked.includes(row))continue;
+      const title=row.title||row.name||'', count=duplicateCounts.get(title)||0;
+      if(!count)continue;
+      const pair=matchGuard.pickWithReasons(req,[selected,row]);
+      if(pair.picked.includes(selected)&&!pair.picked.includes(row)&&pair.rejected.some(x=>x.title===title&&x.reason==='duplicate variant')){
+        used.add(row);picked.push(row);duplicateCounts.set(title,count-1);
+      }
+    }
+  }
+  return {...result,picked};
+}
+
 // ============================================================================
 //  providers/castletv.js  -  the Castle TV provider. Edit this file to change Castle.
 // ============================================================================
@@ -312,7 +333,7 @@ function buildCastleStreams(raw, langLabel, titleLine, resolution) {
                 url: videoUrl,
                 quality: qual,
                 height: qualityHeight(qual),
-                provider: 'CastleTV',
+                provider: 'CastleTV', language: langLabel || 'Unknown audio',
                 headers: PLAYBACK_HEADERS,
                 ...(subtitles.length ? { subtitles } : {})
             });
@@ -328,7 +349,7 @@ function buildCastleStreams(raw, langLabel, titleLine, resolution) {
             url: videoUrl,
             quality: qual,
             height: qualityHeight(qual),
-            provider: 'CastleTV',
+            provider: 'CastleTV', language: langLabel || 'Unknown audio',
             headers: PLAYBACK_HEADERS,
             ...(subtitles.length ? { subtitles } : {})
         });
@@ -368,23 +389,7 @@ async function getCastletvStreams(ctx) {
             ...aliases.map(a => a && (a.title || a.name))].filter(Boolean))];
         const queries = [...new Set([year ? `${title} ${year}` : title, ...titles.slice(0, 4)])];
         const req = {title, aliases: titles.slice(1), type, year: Number(year) || null, season, episode};
-        const results = await Promise.all(queries.map(async keyword => {
-            try { return unwrap(await searchCastle(secKey, keyword)).rows || []; }
-            catch (e) { console.log(`[CastleTV] Search failed: ${e.message}`); return []; }
-        }));
-        const seen = new Set();
-        const adapted = results.flat().map(r => {
-            let y = Number(String(r.releaseDate || r.year || '').match(/(?:19|20)\d{2}/)?.[0]) || 0;
-            if (!y && r.publishTime) {
-                let v = Number(r.publishTime); if (v > 0 && v < 100000000000) v *= 1000;
-                const d = new Date(v); if (Number.isFinite(d.getTime())) y = d.getUTCFullYear();
-            }
-            return {title: r.title || r.name, id: String(r.id || r.redirectId || r.redirectIdStr || ''),
-                type: Number(r.movieType) === 1 ? 'series' : Number(r.movieType) === 2 ? 'movie' : null,
-                year: y || null, row: r};
-        }).filter(r => { const key = JSON.stringify([r.id, r.title, r.year, r.type]); return r.id && !seen.has(key) && seen.add(key); });
-        const selected = matchGuard.pickCandidates(req, adapted);
-        if (!selected.length) return [];
+        const attempted = new Set();
         const extractSelected = async ({row: match}) => {
           try {
         const castleId = (match.id || match.redirectId || match.redirectIdStr || '').toString();
@@ -428,7 +433,7 @@ async function getCastletvStreams(ctx) {
         // two languages, must keep every quality/language entry.
         const seenStreams = new Set();
         const pushUnique = (stream) => {
-            const key = `${stream.name}|${stream.quality}|${stream.url}`;
+            const key = JSON.stringify([stream.name,stream.language,stream.audio,stream.quality,stream.url,stream.headers,stream.subtitles]);
             if (seenStreams.has(key)) return;
             seenStreams.add(key);
             streams.push(stream);
@@ -477,7 +482,28 @@ async function getCastletvStreams(ctx) {
         return streams;
           } catch (e) { console.error('[CastleTV] selected title failed: ' + e.message); return []; }
         };
-        return (await Promise.all(selected.map(extractSelected))).flat();
+        for (const keyword of queries) {
+          let rows=[];
+          try { rows=unwrap(await (ctx.withSearch?ctx.withSearch(()=>searchCastle(secKey,keyword)):searchCastle(secKey,keyword))).rows||[]; }
+          catch(e){console.error('[CastleTV] search failed: '+e.message);continue;}
+          const seen = new Set();
+          const adapted=rows.map(r=>{
+            let y=Number(String(r.releaseDate||r.year||'').match(/(?:19|20)\d{2}/)?.[0])||0;
+            if(!y&&r.publishTime){let v=Number(r.publishTime);if(v>0&&v<100000000000)v*=1000;const d=new Date(v);if(Number.isFinite(d.getTime()))y=d.getUTCFullYear();}
+            return {title:r.title||r.name,id:String(r.id||r.redirectId||r.redirectIdStr||''),type:Number(r.movieType)===1?'series':Number(r.movieType)===2?'movie':null,year:y||null,row:r};
+          }).filter(r=>r.id);
+          const picked=guardWithExactRetries(req,adapted);
+          console.log('[CastleTV] query='+JSON.stringify(keyword)+' accepted='+picked.picked.length+' rejected='+JSON.stringify(picked.rejected));
+          const collected=[],successfulRows=new Set();
+          for(const candidate of picked.picked){
+            const rowKey=JSON.stringify(candidate);if(successfulRows.has(rowKey))continue;
+            let streams=await extractSelected(candidate);
+            if(ctx.decorateVariants)streams=ctx.decorateVariants(streams,candidate);
+            if(streams.length){successfulRows.add(rowKey);collected.push(...streams);ctx.emitStreams?.(streams);}
+          }
+          if(picked.picked.length)return collected;
+        }
+        return [];
     } catch (err) {
         // Never throw out of getStreams: a provider failure must return []
         // so the hub stays up and other providers still answer.
