@@ -1,4 +1,12 @@
 const matchGuard = require('../matching');
+const console = (()=>{const c=globalThis.console;const permitted=x=>typeof x==='string'&&/^\[(guard|pick|meta|stream|final)\]/.test(x);return {log:(...a)=>{if(permitted(a[0]))c.log(...a)},warn:()=>{},error:()=>{},debug:()=>{},info:()=>{}}})();
+
+function logGuard(provider,query,rows,result,req) {
+  const reasons={};for(const x of [...(result.accepted||[]),...(result.rejected||[])])reasons[x.reason]=(reasons[x.reason]||0)+1;
+  const run=req.firstAirYear&&req.lastAirYear?`${req.firstAirYear}-${req.lastAirYear}`:'unknown';
+  console.log(`[guard] provider=${provider} query=${JSON.stringify(query)} results=${rows.length} accepted=${result.picked.length} rejected=${result.rejected.length} reasons=${JSON.stringify(reasons)} run=${run}`);
+}
+
 // Preserve full-list guard decisions. Its duplicate-variant rejections can hide
 // search entries whose actual links or unknown metadata have not been checked.
 function guardWithExactRetries(req,rows){
@@ -388,14 +396,20 @@ async function getCastletvStreams(ctx) {
         const titles = [...new Set([title, details.original_title, details.original_name,
             ...aliases.map(a => a && (a.title || a.name))].filter(Boolean))];
         const queries = [...new Set([year ? `${title} ${year}` : title, ...titles.slice(0, 4)])];
-        const req = {title, aliases: titles.slice(1), type, year: Number(year) || null, season, episode};
+        const req = {title, aliases: titles.slice(1), type, year: Number(year) || null, season, episode, firstAirYear:type==='series'?(ctx.firstAirYear||Number(String(details.first_air_date||'').slice(0,4))||null):null,lastAirYear:type==='series'?(ctx.lastAirYear||Number(String(details.last_air_date||'').slice(0,4))||null):null};
         const attempted = new Set();
-        const extractSelected = async ({row: match}) => {
+        const extractSelected = async (candidate) => {
+          const match=candidate.row;
           try {
         const castleId = (match.id || match.redirectId || match.redirectIdStr || '').toString();
         if (!castleId) return [];
 
         let castleDetails = await getCastleDetails(secKey, castleId);
+        const metadata=unwrap(castleDetails);
+        if(!matchGuard.metaIdentityOk(req,candidate,metadata,true)){
+          console.log('[meta] provider=castletv accepted=0 rejected=1 reason=identity');return [];
+        }
+        console.log('[meta] provider=castletv accepted=1 rejected=0');
         let activeId = castleId;
 
         if (type === 'series') {
@@ -493,13 +507,13 @@ async function getCastletvStreams(ctx) {
             return {title:r.title||r.name,id:String(r.id||r.redirectId||r.redirectIdStr||''),type:Number(r.movieType)===1?'series':Number(r.movieType)===2?'movie':null,year:y||null,row:r};
           }).filter(r=>r.id);
           const picked=guardWithExactRetries(req,adapted);
-          console.log('[CastleTV] query='+JSON.stringify(keyword)+' accepted='+picked.picked.length+' rejected='+JSON.stringify(picked.rejected));
+          logGuard('castletv',keyword,adapted,picked,req);
           const collected=[],successfulRows=new Set();
-          for(const candidate of picked.picked){
-            const rowKey=JSON.stringify(candidate);if(successfulRows.has(rowKey))continue;
+          let pickIndex=0;for(const candidate of picked.picked){
+            pickIndex++;const rowKey=JSON.stringify(candidate);if(successfulRows.has(rowKey)){console.log(`[pick] provider=castletv index=${pickIndex} skipped=already-seen`);continue;}
             let streams=await extractSelected(candidate);
             if(ctx.decorateVariants)streams=ctx.decorateVariants(streams,candidate);
-            if(streams.length){successfulRows.add(rowKey);collected.push(...streams);ctx.emitStreams?.(streams);}
+            console.log(`[pick] provider=castletv index=${pickIndex} streams=${streams.length}`);if(streams.length){successfulRows.add(rowKey);collected.push(...streams);ctx.emitStreams?.(streams);}
           }
           if(picked.picked.length)return collected;
         }
