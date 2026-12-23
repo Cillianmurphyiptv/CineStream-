@@ -1,4 +1,25 @@
 const matchGuard = require('../matching');
+// Preserve full-list guard decisions. Its duplicate-variant rejections can hide
+// search entries whose actual links or unknown metadata have not been checked.
+function guardWithExactRetries(req,rows){
+  const result=matchGuard.pickWithReasons(req,rows),picked=[],used=new Set();
+  const duplicateCounts=new Map();
+  for(const x of result.rejected||[])if(x.reason==='duplicate variant')duplicateCounts.set(x.title,(duplicateCounts.get(x.title)||0)+1);
+  for(const selected of result.picked){
+    picked.push(selected);used.add(selected);
+    for(const row of rows){
+      if(used.has(row)||result.picked.includes(row))continue;
+      const title=row.title||row.name||'', count=duplicateCounts.get(title)||0;
+      if(!count)continue;
+      const pair=matchGuard.pickWithReasons(req,[selected,row]);
+      if(pair.picked.includes(selected)&&!pair.picked.includes(row)&&pair.rejected.some(x=>x.title===title&&x.reason==='duplicate variant')){
+        used.add(row);picked.push(row);duplicateCounts.set(title,count-1);
+      }
+    }
+  }
+  return {...result,picked};
+}
+
 'use strict';
 // ===========================================================================
 //  providers/netmirror.js  -  the NetMirror provider for this hub.
@@ -559,39 +580,29 @@ function episodeNumberOf(value) {
 }
 
 // ---------- catalogue ----------
-async function findPost(titles, primary, year, type) {
-    const stamp = Math.round(Date.now() / 1000);
-    const queries = [];
-    for (const title of titles.slice(0, 3)) queries.push(title);
-    if (year && primary[0]) queries.push(`${primary[0]} ${year}`);
-    const batches = await Promise.all([...new Set(queries.slice(0, 4))].map(async query => {
-        try {
-            const data = await newtvGet(`/search.php?s=${encodeURIComponent(query)}&t=${stamp}`);
-            return Array.isArray(data?.searchResult) ? data.searchResult : [];
-        } catch (error) { console.error('[Netmirror] search failed: ' + error.message); return []; }
-    }));
-    const found = batches.flat();
-    if (!found.length && queries[0]) {
-        try { found.push(...await relaySearch(queries[0], stamp)); } catch (e) { console.error('[Netmirror] relay search: ' + e.message); }
+async function* findPosts(titles, primary, year, type, season, episode, withSearch) {
+    const stamp=Math.round(Date.now()/1000);
+    const queries=[...new Set([year?`${primary[0]} ${year}`:primary[0],primary[0],...titles.slice(1)].filter(Boolean))];
+    const attempted=new Set();
+    const req={title:titles[0],aliases:titles.slice(1),year,type,season,episode};
+    for(const query of queries){
+      let found=[];
+      try { const task=()=>newtvGet(`/search.php?s=${encodeURIComponent(query)}&t=${stamp}`);const data=await (withSearch?withSearch(task):task());found=Array.isArray(data?.searchResult)?data.searchResult:[]; }
+      catch(e){console.error('[Netmirror] search failed: '+e.message);}
+      if(!found.length)try{found=await relaySearch(query,stamp);}catch(e){console.error('[Netmirror] relay failed: '+e.message);}
+      const rows=found.filter(item=>item&&item.id).map(item=>({id:String(item.id),title:item.t||item.title||item.name,year:item.y||item.year||null,row:item}));
+      const picked=guardWithExactRetries(req,rows);
+      console.log('[Netmirror] query='+JSON.stringify(query)+' accepted='+picked.picked.length+' rejected='+JSON.stringify(picked.rejected));
+      for(const selected of picked.picked){
+        const hit=selected.row;let post;
+        try{post=await newtvGet(`/post.php?id=${encodeURIComponent(hit.id)}&t=${stamp}`);}catch{post=null;}
+        if(!post||(type==='series'&&!post.season)){try{const r=await relayPost(String(hit.id),stamp);if(r&&(r.title||r.season))post=r;}catch{}}
+        const title=String(post?.title||hit.t||hit.title||'');
+        if(!matchGuard.metaIdentityOk(req,selected,{title},true))continue;
+        yield {id:String(hit.id),post,title,candidateTitle:selected.title};
+      }
+      if(picked.picked.length)break;
     }
-    const seen = new Set();
-    const rows = found.filter(item => { if (!item || !item.id) return false; const key = JSON.stringify([item.id, item.t || item.title || item.name, item.y || item.year]); return !seen.has(key) && seen.add(key); })
-        .map(item => ({id: String(item.id), title: item.t || item.title || item.name,
-            year: item.y || item.year || null, row: item}));
-    const req = {title: titles[0], aliases: titles.slice(1), year, type};
-    const selected = matchGuard.pickCandidates(req, rows);
-    return (await Promise.all(selected.map(async selectedRow => {
-        const hit = selectedRow.row;
-        let post;
-        try { post = await newtvGet(`/post.php?id=${encodeURIComponent(hit.id)}&t=${stamp}`); }
-        catch (error) { post = null; }
-        if (!post || (type === 'series' && !post.season)) {
-            try { const relayed = await relayPost(String(hit.id), stamp); if (relayed && (relayed.title || relayed.season)) post = relayed; } catch (e) { console.error('[Netmirror] relay post: ' + e.message); }
-        }
-        const postTitle = String(post?.title || hit.t || hit.title || '');
-        if (!matchGuard.metaIdentityOk(req, selectedRow, {title: postTitle}, true)) return null;
-        return { id: String(hit.id), post, title: postTitle };
-    }))).filter(Boolean);
 }
 async function relaySearch(query, stamp) {
     if (!query) return [];
@@ -667,9 +678,10 @@ function subtitlesFromTracks(tracks, base) {
         if (String(track.kind || '').toLowerCase() !== 'captions') continue;
         const url = absoluteUrl(base || MIRROR, track.file);
         if (!/^https?:/i.test(url)) continue;
-        if (seen.has(url)) continue;
-        seen.add(url);
         const label = String(track.label || 'Subtitle');
+        const subKey=JSON.stringify([url,label,track.language,track.srclang]);
+        if (seen.has(subKey)) continue;
+        seen.add(subKey);
         subtitles.push({ url, lang: label, label });
     }
     return subtitles;
@@ -684,8 +696,9 @@ function subtitlesFromMaster(text) {
         const lang = (/LANGUAGE="([^"]*)"/.exec(line) || [])[1] || '';
         const name = (/NAME="([^"]*)"/.exec(line) || [])[1] || 'Subtitle';
         const url = absoluteUrl('', uri);
-        if (seen.has(url)) continue;
-        seen.add(url);
+        const subKey=JSON.stringify([url,lang,name]);
+        if (seen.has(subKey)) continue;
+        seen.add(subKey);
         subtitles.push({ url, lang: lang || name, label: name });
     }
     return subtitles;
@@ -711,8 +724,6 @@ async function getStreams(ctx) {
         if (!titles.length) { console.log('[Netmirror] empty reason=no-titles'); return []; }
         const year = Number(String(details.release_date || details.first_air_date || '').slice(0, 4));
 
-        const posts = await findPost(titles, primary, year, ctx.type);
-        if (!posts.length) { console.log(`[Netmirror] empty reason=no-catalogue-match title="${primary[0]}"`); return []; }
         const extractSelected = async post => {
         try {
         console.log(`[Netmirror] catalogue hit "${post.title}" id=${post.id}`);
@@ -742,13 +753,14 @@ async function getStreams(ctx) {
                     const url = absoluteUrl(MOBILE, source.file);
                     if (!/^https:/i.test(url)) continue;
                     const { quality, height } = qualityOf(source);
-                    if (streams.some(existing => existing.url === url && existing.quality === quality)) continue;
+                    const language=String(source.language||source.lang||'Unknown audio');
+                    if (streams.some(existing => existing.url === url && existing.quality === quality && existing.language === language)) continue;
                     streams.push({
-                        name: `Netmirror [English] | ${quality}`,
+                        name: `Netmirror [${language}] | ${quality}`,
                         title: `${post.title}${year ? ` (${year})` : ''}\nNetmirror | ${quality}`,
                         url, quality, height,
                         provider: 'Netmirror', sourceName: 'Netmirror', sourceKey: 'netmirror',
-                        language: 'English',
+                        language,
                         kind: /\.m3u8(\?|$)/i.test(url) ? 'hls' : 'file',
                         headers: playbackHeaders,
                         subtitles
@@ -776,11 +788,11 @@ async function getStreams(ctx) {
             if (preview) {
                 const merged = subtitles.length ? subtitles : preview.subtitles;
                 streams.push({
-                    name: 'Netmirror [English] | Preview',
+                    name: 'Netmirror [Unknown audio] | Preview',
                     title: `${post.title}${year ? ` (${year})` : ''}\nNetmirror | Preview`,
                     url: preview.url, quality: 'Auto', height: 0,
                     provider: 'Netmirror', sourceName: 'Netmirror', sourceKey: 'netmirror',
-                    language: 'English', kind: 'hls',
+                    language: 'Unknown audio', kind: 'hls',
                     headers: { 'User-Agent': NEWTV_UA, Referer: PLAY_REFERER },
                     subtitles: merged
                 });
@@ -791,7 +803,8 @@ async function getStreams(ctx) {
         return streams;
         } catch (e) { console.error('[Netmirror] selected title failed: ' + e.message); return []; }
         };
-        return (await Promise.all(posts.map(extractSelected))).flat();
+        const collected=[];for await (const post of findPosts(titles,primary,year,ctx.type,ctx.season,ctx.episode,ctx.withSearch)) { let streams=await extractSelected(post);if(ctx.decorateVariants)streams=ctx.decorateVariants(streams,{title:post.candidateTitle||post.title});if(streams.length){collected.push(...streams);ctx.emitStreams?.(streams);} }
+        return collected;
     } catch (error) {
         console.error('[Netmirror] failed: ' + (error && error.message));
         return [];
