@@ -180,13 +180,30 @@ function __yearRangeIn(s) {
   return from <= to ? { from: from, to: to } : null;
 }
 function __wantedYears(req) {
-  var out = [];
-  [req && req.year, req && req.firstAirYear,
-   req && req.seasonYear].forEach(function (y) {
+  var out = [], values = [req && req.year];
+  if (__typeOf(req && req.type) === 'series') {
+    values.push(req && req.firstAirYear, req && req.seasonYear,
+      req && req.runYears && req.runYears[0]);
+  }
+  values.forEach(function (y) {
     var n = __year(y);
     if (n && out.indexOf(n) < 0) out.push(n);
   });
   return out;
+}
+// A series run is accepted only with both real endpoints and explicit series type.
+function __seriesRun(req, c, titleScore, info) {
+  if (__typeOf(req && req.type) !== 'series' || titleScore < 96
+      || __knownTypes(c).indexOf('series') < 0
+      || __typeContradicts(req, c)) return null;
+  var years = req && req.runYears;
+  var first = __year(req && req.firstAirYear)
+    || __year(years && years[0]);
+  var last = __year(req && req.lastAirYear)
+    || __year(years && years[1]);
+  if (!first || !last || last <= first || !info.year
+      || info.year < first || info.year > last) return null;
+  return { first: first, last: last };
 }
 function __candYearInfo(c) {
   var field = c && (c.year || c.releaseDate
@@ -1812,6 +1829,8 @@ function __evaluate(req, c, opts) {
       if (score > best) best = score;
     });
   });
+  var run = __seriesRun(req, c, mainScore, info);
+  if (run) rel = { known: true, exact: true, diff: 0, want: run.first };
   if (idVerified) {
     // Only independently verified ID evidence wins
     // outright (score 1000) and bypasses year
@@ -1828,7 +1847,7 @@ function __evaluate(req, c, opts) {
     }
     return out(1000, 'id match',
       { yearDiff: rel.known ? rel.diff : -1,
-        effectiveYear: info.year });
+        effectiveYear: run ? run.first : info.year });
   }
   if (idMatches && !idProven && !best) {
     return out(-1, 'unverified id provenance');
@@ -1848,7 +1867,7 @@ function __evaluate(req, c, opts) {
   if (rel.known) {
     if (rel.exact) {
       score += 10;
-      reason += info.range ? ' year in range' : ' year match';
+      reason += run ? ' year in run ' + run.first + '-' + run.last : (info.range ? ' year in range' : ' year match');
     } else if (rel.diff === 1 && best >= 93) {
       // 1-year tolerance only on strong title evidence.
       score += 2;
@@ -1940,6 +1959,18 @@ function __metaIdentityOk(req, best, m, viaChain) {
   var metaInfo = __candYearInfo(m);
   var wanted = __wantedYears(req);
   var rel = __yearRelation(wanted, metaInfo);
+  var metaRunCandidate = m;
+  // Chain-bound metadata may omit type when the selected result explicitly
+  // declares series; do not infer a type without that guarded chain.
+  if (viaChain && best && __knownTypes(best).indexOf('series') >= 0
+      && !__knownTypes(m).length) {
+    metaRunCandidate = {};
+    for (var mk in m) metaRunCandidate[mk] = m[mk];
+    metaRunCandidate.type = 'series';
+  }
+  var metaRun = __seriesRun(req, metaRunCandidate,
+    __mainTitleScore(req, m, wanted, metaInfo.year), metaInfo);
+  if (metaRun) rel = { known: true, exact: true, diff: 0, want: metaRun.first };
   var bestYear = best && best !== req
     ? __candYearInfo(best).year : 0;
   if (rel.known && rel.diff > 2) return false;
@@ -2034,14 +2065,34 @@ function __metaIdentityOk(req, best, m, viaChain) {
 // metadata, or a style-only title difference: article,
 // release words, alias name) are all kept, no cap.
 function __variantMeta(c) {
-  // Labels are case-insensitive; header/subtitle values
-  // are not. Never lowercase the whole key.
-  return JSON.stringify([
-    String(c.quality || '').toLowerCase(),
-    String(c.language || c.lang || '').toLowerCase(),
+  var text = String(c.title || c.name || '').toLowerCase();
+  var q = String(c.quality || '').toLowerCase().trim();
+  if (!q) {
+    var qm = /\b(2160p|1080p|720p|480p|4k|uhd|fhd|hd)\b/i.exec(text);
+    q = qm ? qm[1].toLowerCase() : '';
+  }
+  if (q === 'uhd' || q === '2160p') q = '4k';
+  if (q === 'fhd') q = '1080p';
+  if (q === 'hd') q = '720p';
+  var lang = String(c.language || c.lang || '').toLowerCase().trim();
+  if (!lang) {
+    var words = text.match(/\b(english|hindi|tamil|telugu|malayalam|bengali|kannada|marathi|punjabi|korean|japanese|urdu|spanish|french|german|chinese|arabic|russian|portuguese|italian|turkish)\b/g);
+    lang = words ? words.join(' ') : '';
+  }
+  var audio = String(c.audio || c.audioLanguage || c.audio_language || '').toLowerCase().trim();
+  if (!audio && /\bdual[ ._-]*audio\b/.test(text)) audio = 'dual audio';
+  if (!audio && /\bmulti(?:ple)?[ ._-]*audio\b/.test(text)) audio = 'multi audio';
+  return JSON.stringify([q,lang,audio,
     String(c.server || c.source || '').toLowerCase(),
     __stableJson(c.headers || {}, true),
     __stableJson(c.subtitles || [], false)]);
+}
+function __variantCertain(c) {
+  var v = JSON.parse(__variantMeta(c));
+  var qualityKnown = v[0] && !/^(auto|unknown|und|n\/?a)$/.test(v[0]);
+  var langKnown = v[1] && !/^(original|unknown(?: audio)?|und|n\/?a)$/.test(v[1]);
+  var audioKnown = v[2] && !/^(original|unknown(?: audio)?|und|n\/?a)$/.test(v[2]);
+  return !!(qualityKnown && (langKnown || audioKnown));
 }
 function __pickInternal(req, list) {
   var entries = [];
@@ -2069,6 +2120,7 @@ function __pickInternal(req, list) {
     });
     // No candidate cap here: nothing is truncated.
     return { picked: picked, rejected: rejected,
+             accepted: entries.filter(function (e) { return e.picked; }).map(function (e) { return { reason: e.reason }; }),
              truncated: 0 };
   }
   function ambiguous() {
@@ -2088,6 +2140,15 @@ function __pickInternal(req, list) {
     return e.score >= 1000;
   });
   if (!hasId && scored.length > 1) {
+    var seenTmdb = {}, seenImdb = {}, tmdbCount = 0, imdbCount = 0;
+    scored.forEach(function (e) {
+      if (e.score < 80) return;
+      var t = String(e.c.tmdbId || e.c.tmdb_id || '');
+      var im = String(e.c.imdbId || e.c.imdb_id || '').toLowerCase();
+      if (t && !seenTmdb[t]) { seenTmdb[t] = true; tmdbCount++; }
+      if (im && !seenImdb[im]) { seenImdb[im] = true; imdbCount++; }
+    });
+    if (tmdbCount > 1 || imdbCount > 1) return ambiguous();
     var exact = scored.filter(function (e) {
       return e.yearDiff === 0;
     });
@@ -2095,11 +2156,13 @@ function __pickInternal(req, list) {
       return e.yearDiff >= 1;
     });
     if (exact.length && dated.length) {
-      dated.forEach(function (e) {
-        e.reason = 'exact year preferred';
-      });
       scored = scored.filter(function (e) {
-        return e.yearDiff < 1;
+        if (e.yearDiff < 1) return true;
+        var same = __variantCertain(e.c) && exact.some(function (x) {
+          return __variantCertain(x.c) && __variantMeta(x.c) === __variantMeta(e.c);
+        });
+        if (same) e.reason = 'exact year preferred';
+        return !same;
       });
     } else if (dated.length) {
       var years = [];
@@ -2122,8 +2185,8 @@ function __pickInternal(req, list) {
     if (datedNow.length) {
       scored = scored.filter(function (e) {
         if (e.yearDiff >= 0) return true;
-        var dup = datedNow.some(function (d) {
-          return __identityTitle(req, d.c)
+        var dup = __variantCertain(e.c) && datedNow.some(function (d) {
+          return __variantCertain(d.c) && __identityTitle(req, d.c)
               === __identityTitle(req, e.c)
             && __variantMeta(d.c) === __variantMeta(e.c)
             && String(__linkOf(d.c))
@@ -2189,20 +2252,13 @@ function __pickInternal(req, list) {
           && ((year && !topYear) || (!year && topYear))) {
         return ambiguous();
       }
-      var eClean = __norm(
-        entry.c.title || entry.c.name || '');
-      if (eClean === topClean && year === topYear
-          && __variantMeta(entry.c) === __variantMeta(top.c)
-          && String(__linkOf(entry.c))
-            !== String(__linkOf(top.c))) {
-        return ambiguous();
-      }
+
     }
     if (entry.score < 80 && entry !== top) {
       entry.reason = 'score below 80';
       continue;
     }
-    if (year && topYear && year !== topYear) {
+    if (year && topYear && year !== topYear && !__wantedYears(req).length) {
       entry.reason = 'year ' + year + ' vs ' + topYear;
       continue;
     }
